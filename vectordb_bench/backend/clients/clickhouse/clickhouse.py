@@ -34,6 +34,7 @@ class Clickhouse(VectorDB):
         self.index_param = self.case_config.index_param()
         self.search_param = self.case_config.search_param()
         self.session_param = self.case_config.session_param()
+        self._normalize_index_granularity()
 
         self._index_name = "clickhouse_index"
         self._primary_field = "id"
@@ -43,7 +44,7 @@ class Clickhouse(VectorDB):
         self.conn = self._create_connection(**self.db_config, settings=self.session_param)
 
         if drop_old:
-            log.info(f"Clickhouse client drop table : {self.table_name}")
+            # log.info(f"Clickhouse client drop table : {self.table_name}")
             self._drop_table()
             self._create_table(dim)
             if self.case_config.create_index_before_load:
@@ -79,7 +80,7 @@ class Clickhouse(VectorDB):
                 f'ALTER TABLE {self.db_config["database"]}.{self.table_name} DROP INDEX {self._index_name}'
             )
         except Exception as e:
-            log.warning(f"Failed to drop index on table {self.db_config['database']}.{self.table_name}: {e}")
+            # log.warning(f"Failed to drop index on table {self.db_config['database']}.{self.table_name}: {e}")
             raise e from None
 
     def _drop_table(self):
@@ -88,11 +89,27 @@ class Clickhouse(VectorDB):
         try:
             self.conn.command(f'DROP TABLE IF EXISTS {self.db_config["database"]}.{self.table_name}')
         except Exception as e:
-            log.warning(f"Failed to drop table {self.db_config['database']}.{self.table_name}: {e}")
+            # log.warning(f"Failed to drop table {self.db_config['database']}.{self.table_name}: {e}")
             raise e from None
+
+    def _normalize_index_granularity(self) -> None:
+        """Keep granularity in a practical range so vector index can be built effectively."""
+        granularity = self.index_param.get("granularity")
+        if not isinstance(granularity, int) or granularity <= 0:
+            self.index_param["granularity"] = 100
+            # log.warning("Invalid ClickHouse index granularity %r, fallback to 100", granularity)
+            return
+        if granularity >= 1_000_000:
+            self.index_param["granularity"] = 100
+            # log.warning("ClickHouse index granularity %d is too large, fallback to 100", granularity)
 
     def _perfomance_tuning(self):
         self.conn.command("SET materialize_skip_indexes_on_insert = 1")
+
+    def _print_sql(self, label: str, sql: str) -> None:
+        # SQL debug logging is intentionally disabled for benchmark runs.
+        # print(f"[CH SQL] {label}:\n{sql}", flush=True)
+        return
 
     def _create_index(self):
         assert self.conn is not None, "Connection is not initialized"
@@ -106,7 +123,7 @@ class Clickhouse(VectorDB):
                     query = f"""
                         ALTER TABLE {self.db_config["database"]}.{self.table_name}
                         ADD INDEX {self._index_name} {self._vector_field}
-                        TYPE vector_similarity('hnsw', '{self.index_param["metric_type"]}',{self.dim},
+                        TYPE vector_similarity('hnsw', '{self.index_param["metric_type"]}', {self.dim},
                         '{self.index_param["quantization"]}',
                         {self.index_param["params"]["M"]}, {self.index_param["params"]["efConstruction"]})
                         GRANULARITY {self.index_param["granularity"]}
@@ -120,9 +137,10 @@ class Clickhouse(VectorDB):
                         """
                 self.conn.command(cmd=query)
             else:
-                log.warning("HNSW is only avaliable method in clickhouse now")
+                # log.warning("HNSW is only avaliable method in clickhouse now")
+                pass
         except Exception as e:
-            log.warning(f"Failed to create Clickhouse vector index on table: {self.table_name} error: {e}")
+            # log.warning(f"Failed to create Clickhouse vector index on table: {self.table_name} error: {e}")
             raise e from None
 
     def _create_table(self, dim: int):
@@ -140,7 +158,7 @@ class Clickhouse(VectorDB):
             )
 
         except Exception as e:
-            log.warning(f"Failed to create Clickhouse table: {self.table_name} error: {e}")
+            # log.warning(f"Failed to create Clickhouse table: {self.table_name} error: {e}")
             raise e from None
 
     def optimize(self, data_size: int | None = None):
@@ -170,7 +188,7 @@ class Clickhouse(VectorDB):
             )
             return len(metadata), None
         except Exception as e:
-            log.warning(f"Failed to insert data into Clickhouse table ({self.table_name}), error: {e}")
+            # log.warning(f"Failed to insert data into Clickhouse table ({self.table_name}), error: {e}")
             return 0, e
 
     def search_embedding(
@@ -181,52 +199,59 @@ class Clickhouse(VectorDB):
         timeout: int | None = None,
     ) -> list[int]:
         assert self.conn is not None, "Connection is not initialized"
-        parameters = {
-            "primary_field": self._primary_field,
-            "vector_field": self._vector_field,
-            "schema": self.db_config["database"],
-            "table": self.table_name,
-            "gt": 0 if filters is None else filters.get("id", 0),
-            "k": k,
-            "metric_type": self.search_param["metric_type"],
-            "query": query,
-        }
+        schema = self.db_config["database"]
+        table = self.table_name
+        pf = self._primary_field
+        vf = self._vector_field
+        gt = 0 if filters is None else filters.get("id", 0)
+
         if self.case_config.metric_type == "COSINE":
             if filters:
-                result = self.conn.query(
-                    "SELECT {primary_field:Identifier}, {vector_field:Identifier} "
-                    "FROM {schema:Identifier}.{table:Identifier} "
-                    "WHERE {primary_field:Identifier} > {gt:UInt32} "
-                    "ORDER BY cosineDistance(embedding,{query:Array(Float64)}) "
-                    "LIMIT {k:UInt32}",
-                    parameters=parameters,
-                ).result_rows
+                sql = (
+                    f"WITH {query} AS q\n"
+                    f"SELECT {pf}\n"
+                    f"FROM {schema}.{table}\n"
+                    f"WHERE {pf} > {gt}\n"
+                    f"ORDER BY cosineDistance({vf}, q) ASC\n"
+                    f"LIMIT {k}\n"
+                    "SETTINGS vector_search_filter_strategy = 'prefilter';"
+                )
+                self._print_sql("cosine+filter", sql)
+                result = self.conn.query(sql).result_rows
                 return [int(row[0]) for row in result]
 
-            result = self.conn.query(
-                "SELECT {primary_field:Identifier}, {vector_field:Identifier} "
-                "FROM {schema:Identifier}.{table:Identifier} "
-                "ORDER BY cosineDistance(embedding,{query:Array(Float64)}) "
-                "LIMIT {k:UInt32}",
-                parameters=parameters,
-            ).result_rows
-            return [int(row[0]) for row in result]
-        if filters:
-            result = self.conn.query(
-                "SELECT {primary_field:Identifier}, {vector_field:Identifier} "
-                "FROM {schema:Identifier}.{table:Identifier} "
-                "WHERE {primary_field:Identifier} > {gt:UInt32} "
-                "ORDER BY L2Distance(embedding,{query:Array(Float64)}) "
-                "LIMIT {k:UInt32}",
-                parameters=parameters,
-            ).result_rows
+            sql = (
+                f"WITH {query} AS q\n"
+                f"SELECT {pf}\n"
+                f"FROM {schema}.{table}\n"
+                f"ORDER BY cosineDistance({vf}, q) ASC\n"
+                f"LIMIT {k};"
+            )
+            self._print_sql("cosine no-filter", sql)
+            result = self.conn.query(sql).result_rows
             return [int(row[0]) for row in result]
 
-        result = self.conn.query(
-            "SELECT {primary_field:Identifier}, {vector_field:Identifier} "
-            "FROM {schema:Identifier}.{table:Identifier} "
-            "ORDER BY L2Distance(embedding,{query:Array(Float64)}) "
-            "LIMIT {k:UInt32}",
-            parameters=parameters,
-        ).result_rows
+        if filters:
+            sql = (
+                f"WITH {query} AS q\n"
+                f"SELECT {pf}\n"
+                f"FROM {schema}.{table}\n"
+                f"WHERE {pf} > {gt}\n"
+                f"ORDER BY L2Distance({vf}, q) ASC\n"
+                f"LIMIT {k}\n"
+                "SETTINGS vector_search_filter_strategy = 'prefilter';"
+            )
+            self._print_sql("L2+filter", sql)
+            result = self.conn.query(sql).result_rows
+            return [int(row[0]) for row in result]
+
+        sql = (
+            f"WITH {query} AS q\n"
+            f"SELECT {pf}\n"
+            f"FROM {schema}.{table}\n"
+            f"ORDER BY L2Distance({vf}, q) ASC\n"
+            f"LIMIT {k};"
+        )
+        self._print_sql("L2 no-filter", sql)
+        result = self.conn.query(sql).result_rows
         return [int(row[0]) for row in result]

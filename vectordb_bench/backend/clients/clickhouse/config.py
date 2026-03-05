@@ -17,7 +17,7 @@ class ClickhouseConfigDict(TypedDict):
 
 class ClickhouseConfig(DBConfig):
     user: str = "clickhouse"
-    password: SecretStr
+    password: SecretStr = SecretStr("")
     host: str = "localhost"
     port: int = 8123
     db_name: str = "default"
@@ -65,7 +65,7 @@ class ClickhouseHNSWConfig(ClickhouseIndexConfig):
     ef: int | None = None
     index: IndexType = IndexType.HNSW
     quantization: str | None = "bf16"  # Default is bf16. Possible values are f64, f32, f16, bf16, or i8
-    granularity: int | None = 10_000_000  # Size of the index granules. By default, in CH it's equal 10.000.000
+    granularity: int | None = 100  # Recommended range for vector index is usually small (e.g. 1-100)
 
     def index_param(self) -> dict:
         return {

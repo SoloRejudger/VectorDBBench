@@ -55,6 +55,7 @@ class AliyunOSSReader(DatasetReader):
     def __init__(self):
         import oss2
 
+        self.oss2 = oss2
         self.bucket = oss2.Bucket(oss2.AnonymousAuth(), self.remote_root, "benchmark", True)
 
     def validate_file(self, remote: pathlib.Path, local: pathlib.Path) -> bool:
@@ -67,6 +68,52 @@ class AliyunOSSReader(DatasetReader):
             return False
 
         return True
+
+    def _download_file(self, remote_file: pathlib.PurePosixPath, local_file: pathlib.Path):
+        """使用 oss2.resumable_download 下载单个文件，支持断点续传和多线程分片"""
+        import oss2
+
+        remote_size = self.bucket.get_object_meta(remote_file.as_posix()).content_length
+        log.info(f"Downloading {remote_file.name} ({remote_size / 1024**3:.2f} GB) -> {local_file}")
+
+        pbar = tqdm(
+            total=remote_size,
+            unit="B",
+            unit_scale=True,
+            unit_divisor=1024,
+            desc=remote_file.name,
+            leave=True,
+        )
+        last_consumed = [0]
+
+        def progress_callback(consumed, total):
+            delta = consumed - last_consumed[0]
+            pbar.update(delta)
+            last_consumed[0] = consumed
+
+        store = oss2.ResumableDownloadStore(root=str(local_file.parent / ".oss_checkpoint"))
+        max_retries = 10
+        for attempt in range(1, max_retries + 1):
+            try:
+                oss2.resumable_download(
+                    self.bucket,
+                    remote_file.as_posix(),
+                    str(local_file.absolute()),
+                    multiget_threshold=10 * 1024 * 1024,   # 10 MB 以上走分片
+                    part_size=256 * 1024 * 1024,            # 每片 256 MB
+                    num_threads=4,                          # 4 线程并行
+                    progress_callback=progress_callback,
+                    store=store,
+                )
+                break  # 成功则退出重试循环
+            except Exception as e:
+                if attempt < max_retries:
+                    log.warning(f"Download interrupted (attempt {attempt}/{max_retries}), retrying from checkpoint: {e}")
+                else:
+                    pbar.close()
+                    raise
+        pbar.close()
+        log.info(f"Finished downloading {remote_file.name}")
 
     def read(self, dataset: str, files: list[str], local_ds_root: pathlib.Path):
         downloads = []
@@ -86,18 +133,24 @@ class AliyunOSSReader(DatasetReader):
                 remote_file = pathlib.PurePosixPath("benchmark", dataset, file)
                 local_file = local_ds_root.joinpath(file)
 
-                if (not local_file.exists()) or (not self.validate_file(remote_file, local_file)):
-                    log.info(f"local file: {local_file} not match with remote: {remote_file}; add to downloading list")
+                if not local_file.exists():
+                    log.info(f"local file: {local_file} not exist; add to downloading list")
                     downloads.append((remote_file, local_file))
+                else:
+                    try:
+                        if not self.validate_file(remote_file, local_file):
+                            log.info(f"local file: {local_file} not match with remote: {remote_file}; add to downloading list")
+                            downloads.append((remote_file, local_file))
+                    except Exception as e:
+                        log.warning(f"Failed to validate remote file {remote_file} (network unreachable?), assuming local file is valid: {e}")
+                        continue
 
         if len(downloads) == 0:
             return
 
         log.info(f"Start to downloading files, total count: {len(downloads)}")
-        for remote_file, local_file in tqdm(downloads):
-            log.debug(f"downloading file {remote_file} to {local_file}")
-            self.bucket.get_object_to_file(remote_file.as_posix(), local_file.absolute())
-
+        for remote_file, local_file in downloads:
+            self._download_file(remote_file, local_file)
         log.info(f"Succeed to download all files, downloaded file count = {len(downloads)}")
 
 
