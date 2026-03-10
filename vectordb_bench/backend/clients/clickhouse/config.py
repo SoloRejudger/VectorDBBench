@@ -65,7 +65,9 @@ class ClickhouseHNSWConfig(ClickhouseIndexConfig):
     ef: int | None = None
     index: IndexType = IndexType.HNSW
     quantization: str | None = "bf16"  # Default is bf16. Possible values are f64, f32, f16, bf16, or i8
-    granularity: int | None = 100  # Recommended range for vector index is usually small (e.g. 1-100)
+    # ClickHouse vector index docs recommend a large GRANULARITY by default (100 million).
+    # Smaller values can be used only when memory pressure requires it.
+    granularity: int | None = 100_000_000
 
     def index_param(self) -> dict:
         return {

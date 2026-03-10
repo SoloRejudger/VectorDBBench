@@ -93,15 +93,11 @@ class Clickhouse(VectorDB):
             raise e from None
 
     def _normalize_index_granularity(self) -> None:
-        """Keep granularity in a practical range so vector index can be built effectively."""
+        """Ensure granularity is a valid positive integer."""
         granularity = self.index_param.get("granularity")
         if not isinstance(granularity, int) or granularity <= 0:
-            self.index_param["granularity"] = 100
-            # log.warning("Invalid ClickHouse index granularity %r, fallback to 100", granularity)
-            return
-        if granularity >= 1_000_000:
-            self.index_param["granularity"] = 100
-            # log.warning("ClickHouse index granularity %d is too large, fallback to 100", granularity)
+            self.index_param["granularity"] = 100_000_000
+            # log.warning("Invalid ClickHouse index granularity %r, fallback to 100000000", granularity)
 
     def _perfomance_tuning(self):
         self.conn.command("SET materialize_skip_indexes_on_insert = 1")

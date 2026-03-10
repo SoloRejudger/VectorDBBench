@@ -39,7 +39,18 @@ class ClickhouseTypedDict(TypedDict):
     ]
 
 
-class ClickhouseHNSWTypedDict(CommonTypedDict, ClickhouseTypedDict, HNSWFlavor2): ...
+class ClickhouseHNSWTypedDict(CommonTypedDict, ClickhouseTypedDict, HNSWFlavor2):
+    granularity: Annotated[
+        int,
+        click.option(
+            "--granularity",
+            "--gran",
+            type=int,
+            default=100_000_000,
+            show_default=True,
+            help="ClickHouse vector index GRANULARITY; reduce only when memory pressure is high",
+        ),
+    ]
 
 
 @cli.command()
@@ -62,6 +73,7 @@ def Clickhouse(**parameters: Unpack[ClickhouseHNSWTypedDict]):
             M=parameters["m"],
             efConstruction=parameters["ef_construction"],
             ef=parameters["ef_runtime"],
+            granularity=parameters["granularity"],
         ),
         **parameters,
     )
